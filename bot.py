@@ -14,6 +14,7 @@ from apscheduler.triggers.cron import CronTrigger
 from config import (
     ALLOWED_GROUP_ID,
     BOT_TOKEN,
+    DATABASE_URL,
     FEES_TEXT,
     FORM_TEXT,
     IST,
