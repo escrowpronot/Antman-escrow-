@@ -38,7 +38,7 @@ class Database:
                     id SERIAL PRIMARY KEY,
                     trade_id TEXT UNIQUE NOT NULL,
                     chat_id BIGINT NOT NULL,
-                    form_message_id BIGINT UNIQUE NOT NULL,
+                    form_message_id BIGINT NOT NULL,
                     deal_card_msg_id BIGINT,
                     deal_info TEXT,
                     payment_method TEXT,
@@ -61,6 +61,32 @@ class Database:
                     closed_at TIMESTAMPTZ
                 );
 
+                -- Safe non-destructive migration: allow reusing a form message after /cancel
+                DO $$
+                DECLARE
+                    cname TEXT;
+                BEGIN
+                    SELECT con.conname INTO cname
+                    FROM pg_constraint con
+                    JOIN pg_class rel ON rel.oid = con.conrelid
+                    JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                    JOIN pg_attribute att ON att.attrelid = rel.oid AND att.attnum = ANY(con.conkey)
+                    WHERE nsp.nspname = current_schema()
+                      AND rel.relname = 'deals'
+                      AND con.contype = 'u'
+                      AND att.attname = 'form_message_id'
+                      AND array_length(con.conkey, 1) = 1
+                    LIMIT 1;
+
+                    IF cname IS NOT NULL THEN
+                        EXECUTE format('ALTER TABLE deals DROP CONSTRAINT %I', cname);
+                    END IF;
+                END $$;
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_deals_form_msg_not_cancelled
+                ON deals (form_message_id)
+                WHERE status != 'CANCELLED';
+
                 CREATE TABLE IF NOT EXISTS partial_releases (
                     id SERIAL PRIMARY KEY,
                     trade_id TEXT NOT NULL REFERENCES deals(trade_id) ON DELETE CASCADE,
@@ -70,8 +96,9 @@ class Database:
                 );
             """)
 
-    async def upsert_user(self, user_id: int, username: Optional[str], full_name: str):
+    async def upsert_user(self, user_id: int, username: Optional[str], full_name: Optional[str] = None):
         clean_username = username.lstrip("@").lower() if username else None
+        safe_name = full_name or "User"
         async with self.pool.acquire() as conn:
             await conn.execute("""
                 INSERT INTO users_cache (user_id, username, full_name, updated_at)
@@ -80,7 +107,7 @@ class Database:
                     username = COALESCE(EXCLUDED.username, users_cache.username),
                     full_name = EXCLUDED.full_name,
                     updated_at = NOW();
-            """, user_id, clean_username, full_name)
+            """, user_id, clean_username, safe_name)
 
     async def get_user_id_by_username(self, username: str) -> Optional[int]:
         if not username:
@@ -96,7 +123,7 @@ class Database:
     async def get_deal_by_form_msg(self, form_message_id: int):
         async with self.pool.acquire() as conn:
             return await conn.fetchrow(
-                "SELECT * FROM deals WHERE form_message_id = $1;",
+                "SELECT * FROM deals WHERE form_message_id = $1 AND status != 'CANCELLED';",
                 form_message_id,
             )
 
@@ -300,4 +327,3 @@ class Database:
                 ORDER BY inr DESC, usdt DESC;
             """)
             return completed, refunded, pending, admin_today
-                               
